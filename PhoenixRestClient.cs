@@ -36,6 +36,7 @@ public class PhoenixRestClient : IDisposable
     private readonly HttpClient _httpClient;
     private readonly string _baseUrl;
     private string? _connectionId;
+    private readonly SemaphoreSlim _connectionGate = new(1, 1);
     private bool _disposed = false;
 
     /// <summary>
@@ -140,7 +141,7 @@ public class PhoenixRestClient : IDisposable
                 response.EnsureSuccessStatusCode();
                 var result = await response.Content.ReadAsStringAsync();
                 _connectionId = connectionId;
-                Console.WriteLine($"Connected to Apache Phoenix Query Server at {_baseUrl}");
+                Console.WriteLine($"Connected to Apache Phoenix Query Server at {_baseUrl} ({connectionId})");
                 return;
             }
             catch (HttpRequestException ex)
@@ -266,6 +267,24 @@ public class PhoenixRestClient : IDisposable
     /// If the query executes successfully but returns no rows, an empty DataTable with columns is returned.
     /// </remarks>
     public async Task<DataTable> ExecuteQueryAsync(string sql)
+    {
+        await OpenAsync();
+        var usedConnectionId = _connectionId;
+        try
+        {
+            return await ExecuteQueryOnceAsync(sql);
+        }
+        catch (HttpRequestException ex) when (IsStaleConnection(ex))
+        {
+            // Query Server drops idle Avatica connections. The local id is then
+            // rejected with NoSuchConnectionException. Open a new one and retry once.
+            Console.WriteLine("Phoenix connection is no longer valid. Opening a new one.");
+            await ReconnectAsync(usedConnectionId);
+            return await ExecuteQueryOnceAsync(sql);
+        }
+    }
+
+    private async Task<DataTable> ExecuteQueryOnceAsync(string sql)
     {
         if (_connectionId == null)
         {
@@ -441,6 +460,22 @@ public class PhoenixRestClient : IDisposable
     /// </remarks>
     public async Task<int> ExecuteNonQueryAsync(string sql)
     {
+        await OpenAsync();
+        var usedConnectionId = _connectionId;
+        try
+        {
+            return await ExecuteNonQueryOnceAsync(sql);
+        }
+        catch (HttpRequestException ex) when (IsStaleConnection(ex))
+        {
+            Console.WriteLine("Phoenix connection is no longer valid. Opening a new one.");
+            await ReconnectAsync(usedConnectionId);
+            return await ExecuteNonQueryOnceAsync(sql);
+        }
+    }
+
+    private async Task<int> ExecuteNonQueryOnceAsync(string sql)
+    {
         if (_connectionId == null)
         {
             throw new InvalidOperationException("Connection is not open. Call OpenAsync() first.");
@@ -556,51 +591,47 @@ public class PhoenixRestClient : IDisposable
     /// </summary>
     /// <returns>
     /// DataTable containing table information with columns:
-    /// - TABLE_NAME: Name of the table
-    /// - TABLE_TYPE: Type of the table (e.g., 'u' for user tables)
-    /// - TABLE_SCHEM: Schema name (may be null)
+    /// - TABLE_NAME: Name of the table or view
+    /// - TABLE_TYPE: 'u' for a table, 'v' for a view
     /// </returns>
     /// <exception cref="InvalidOperationException">
     /// Thrown when connection is not open. Call OpenAsync() first.
     /// </exception>
     /// <remarks>
-    /// This method uses a multi-strategy approach to find tables:
-    /// 1. First tries to find user tables (TABLE_TYPE = 'u')
-    /// 2. If no results, tries tables where TABLE_SCHEM IS NULL
-    /// 3. If still no results, gets all tables (limited to 100)
-    /// 
-    /// The method queries SYSTEM.CATALOG which is Phoenix's metadata catalog.
+    /// Phoenix stores one SYSTEM.CATALOG row per column. The table header row is
+    /// the one with COLUMN_NAME and COLUMN_FAMILY null, and TABLE_TYPE 'u' or 'v'.
+    /// Selecting that row returns one line per table or view.
     /// </remarks>
     public async Task<DataTable> GetTablesAsync()
     {
-        // Query for user tables - try multiple approaches to find tables
-        // First try: user tables with TABLE_TYPE = 'u'
-        var tables = await ExecuteQueryAsync(
-            "SELECT TABLE_NAME, TABLE_TYPE, TABLE_SCHEM " +
+        return await ExecuteQueryAsync(
+            "SELECT TABLE_NAME, TABLE_TYPE " +
             "FROM SYSTEM.CATALOG " +
-            "WHERE TABLE_TYPE = 'u' " +
+            "WHERE COLUMN_NAME IS NULL AND COLUMN_FAMILY IS NULL " +
+            "AND TABLE_TYPE IN ('u', 'v') " +
             "ORDER BY TABLE_NAME");
-        
-        // If no results, try without filtering by TABLE_TYPE
-        if (tables.Rows.Count == 0)
+    }
+
+    private async Task ReconnectAsync(string? failedConnectionId)
+    {
+        await _connectionGate.WaitAsync();
+        try
         {
-            tables = await ExecuteQueryAsync(
-                "SELECT TABLE_NAME, TABLE_TYPE, TABLE_SCHEM " +
-                "FROM SYSTEM.CATALOG " +
-                "WHERE TABLE_SCHEM IS NULL " +
-                "ORDER BY TABLE_NAME");
+            if (_connectionId == null || _connectionId == failedConnectionId)
+            {
+                _connectionId = null;
+                await OpenAsync();
+            }
         }
-        
-        // If still no results, try getting all tables
-        if (tables.Rows.Count == 0)
+        finally
         {
-            tables = await ExecuteQueryAsync(
-                "SELECT TABLE_NAME, TABLE_TYPE, TABLE_SCHEM " +
-                "FROM SYSTEM.CATALOG " +
-                "ORDER BY TABLE_NAME LIMIT 100");
+            _connectionGate.Release();
         }
-        
-        return tables;
+    }
+
+    private static bool IsStaleConnection(HttpRequestException ex)
+    {
+        return ex.Message.Contains("NoSuchConnectionException", StringComparison.Ordinal);
     }
 
     /// <summary>
