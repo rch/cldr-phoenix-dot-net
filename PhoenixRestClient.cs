@@ -24,7 +24,9 @@ namespace PhoenixDotNet;
 /// Protocol:
 /// - Uses Avatica JSON protocol (not Protobuf)
 /// - Base URL format: http://{server}:{port}/json
-/// - Request format: {"request": "prepareAndExecute", "connectionId": "...", "sql": "..."}
+/// - SELECT uses createStatement + prepareAndExecute. Query Server 6.0.0 NPEs
+///   on prepare + execute for statements that return a result set, and an
+///   omitted maxRowsInFirstFrame comes back as an empty first frame.
 /// 
 /// Thread Safety:
 /// - This class is not thread-safe. Use a singleton instance per application.
@@ -34,7 +36,6 @@ public class PhoenixRestClient : IDisposable
     private readonly HttpClient _httpClient;
     private readonly string _baseUrl;
     private string? _connectionId;
-    private int _statementIdCounter = 0;
     private bool _disposed = false;
 
     /// <summary>
@@ -111,13 +112,16 @@ public class PhoenixRestClient : IDisposable
             return; // Already connected
         }
 
-        _connectionId = Guid.NewGuid().ToString();
+        // Do not publish the id until Phoenix accepts it. A failed open used to
+        // leave _connectionId set, so later calls skipped reconnect and queried
+        // a connection the server had never opened.
+        var connectionId = Guid.NewGuid().ToString();
         
         // Avatica protocol format for openConnection
         var request = new Dictionary<string, object>
         {
             ["request"] = "openConnection",
-            ["connectionId"] = _connectionId,
+            ["connectionId"] = connectionId,
             ["info"] = new Dictionary<string, object>()
         };
 
@@ -135,6 +139,7 @@ public class PhoenixRestClient : IDisposable
                 var response = await _httpClient.PostAsync("", content);
                 response.EnsureSuccessStatusCode();
                 var result = await response.Content.ReadAsStringAsync();
+                _connectionId = connectionId;
                 Console.WriteLine($"Connected to Apache Phoenix Query Server at {_baseUrl}");
                 return;
             }
@@ -246,8 +251,11 @@ public class PhoenixRestClient : IDisposable
     /// <remarks>
     /// This method:
     /// - Automatically removes trailing semicolons (Phoenix doesn't accept them in REST API)
-    /// - Uses "prepareAndExecute" Avatica request
-    /// - Limits results to 10,000 rows (maxRowCount and maxRowsTotal)
+    /// - Uses createStatement followed by prepareAndExecute. Query Server 6.0.0
+    ///   throws NullPointerException from JdbcMeta.execute for SELECT when the
+    ///   client uses separate prepare and execute calls.
+    /// - Sends maxRowsInFirstFrame. Without it the server returns an empty frame.
+    /// - Limits results to 10,000 rows
     /// - Converts Avatica response to .NET DataTable
     /// - Maps Avatica types to .NET types automatically
     /// 
@@ -267,120 +275,105 @@ public class PhoenixRestClient : IDisposable
         // Remove trailing semicolon if present (Phoenix doesn't accept semicolons in REST API)
         sql = sql.TrimEnd().TrimEnd(';').TrimEnd();
 
-        // Phoenix Query Server 6.0.0 has a bug with prepareAndExecute on JSON endpoint
-        // Use separate prepare and execute steps instead
-        // Step 1: Prepare the statement
-        var statementId = ++_statementIdCounter;
-        var prepareRequest = new Dictionary<string, object>
+        // Query Server 6.0.0: prepare + execute NPEs in JdbcMeta.execute for SELECT
+        // (getParameterMetaData after PreparedStatement.execute). The thin client
+        // path is createStatement, then prepareAndExecute with maxRowsInFirstFrame.
+        const int maxRows = 10000;
+        var statementId = await CreateStatementAsync();
+        try
         {
-            ["request"] = "prepare",
-            ["connectionId"] = _connectionId,
-            ["sql"] = sql
-        };
-
-        var prepareResponse = await _httpClient.PostAsJsonAsync("", prepareRequest);
-        
-        if (!prepareResponse.IsSuccessStatusCode)
-        {
-            var errorContent = await prepareResponse.Content.ReadAsStringAsync();
-            throw new HttpRequestException(
-                $"Phoenix Query Server returned error during prepare: {prepareResponse.StatusCode} - {errorContent}. " +
-                $"This usually means the Phoenix Query Server is not ready or there's a connection issue.");
-        }
-
-        var prepareResponseText = await prepareResponse.Content.ReadAsStringAsync();
-        var prepareResult = JsonSerializer.Deserialize<AvaticaPrepareResponse>(prepareResponseText, new JsonSerializerOptions
-        {
-            PropertyNameCaseInsensitive = true
-        });
-
-        // Extract statement handle from prepare response
-        var statementHandle = prepareResult?.Statement?.Id;
-        if (statementHandle == null)
-        {
-            throw new HttpRequestException(
-                $"Phoenix Query Server did not return a statement handle in prepare response. Response: {prepareResponseText.Substring(0, Math.Min(500, prepareResponseText.Length))}");
-        }
-
-        // Step 2: Execute the prepared statement
-        // Phoenix expects statementHandle as an object with connectionId and id
-        // Note: Phoenix only accepts maxRowCount, not maxRowsTotal
-        // parameterValues is required even if empty
-        var executeRequest = new Dictionary<string, object>
-        {
-            ["request"] = "execute",
-            ["statementHandle"] = new Dictionary<string, object>
+            var executeRequest = new Dictionary<string, object>
             {
-                ["connectionId"] = _connectionId,
-                ["id"] = statementHandle
-            },
-            ["parameterValues"] = new object[0],
-            ["maxRowCount"] = 10000
-        };
+                ["request"] = "prepareAndExecute",
+                ["connectionId"] = _connectionId!,
+                ["statementId"] = statementId,
+                ["sql"] = sql,
+                ["maxRowCount"] = maxRows,
+                ["maxRowsInFirstFrame"] = maxRows
+            };
 
-        var executeResponse = await _httpClient.PostAsJsonAsync("", executeRequest);
-        
-        if (!executeResponse.IsSuccessStatusCode)
-        {
-            // Clean up statement on error
-            try
+            var executeResponse = await _httpClient.PostAsJsonAsync("", executeRequest);
+            var executeResponseText = await executeResponse.Content.ReadAsStringAsync();
+            if (!executeResponse.IsSuccessStatusCode)
             {
-                var closeRequest = new Dictionary<string, object>
-                {
-                    ["request"] = "closeStatement",
-                    ["statementHandle"] = new Dictionary<string, object>
-                    {
-                        ["connectionId"] = _connectionId,
-                        ["id"] = statementHandle
-                    }
-                };
-                await _httpClient.PostAsJsonAsync("", closeRequest);
+                throw new HttpRequestException(
+                    $"Phoenix Query Server returned error during prepareAndExecute: {executeResponse.StatusCode} - {executeResponseText}. " +
+                    $"This usually means the Phoenix Query Server is not ready or there's a connection issue.");
             }
-            catch { }
 
-            var errorContent = await executeResponse.Content.ReadAsStringAsync();
+            var executeResult = JsonSerializer.Deserialize<AvaticaResponse>(executeResponseText, new JsonSerializerOptions
+            {
+                PropertyNameCaseInsensitive = true
+            });
+
+            if (executeResult?.MissingStatement == true)
+            {
+                throw new HttpRequestException(
+                    $"Phoenix Query Server reported missingStatement for statement {statementId}. Response: {executeResponseText.Substring(0, Math.Min(500, executeResponseText.Length))}");
+            }
+
+            if (executeResult?.Results == null || executeResult.Results.Length == 0)
+            {
+                Console.WriteLine($"DEBUG: No results in prepareAndExecute response. Response: {executeResponseText.Substring(0, Math.Min(500, executeResponseText.Length))}");
+                return new DataTable();
+            }
+
+            var dataTable = ConvertToDataTable(executeResult.Results[0]);
+            if (dataTable.Columns.Count > 0 && dataTable.Rows.Count == 0)
+            {
+                Console.WriteLine($"DEBUG: Query returned {dataTable.Columns.Count} columns but 0 rows. SQL: {sql.Substring(0, Math.Min(100, sql.Length))}");
+            }
+
+            return dataTable;
+        }
+        finally
+        {
+            await CloseStatementAsync(statementId);
+        }
+    }
+
+    private async Task<int> CreateStatementAsync()
+    {
+        var request = new Dictionary<string, object>
+        {
+            ["request"] = "createStatement",
+            ["connectionId"] = _connectionId!
+        };
+
+        var response = await _httpClient.PostAsJsonAsync("", request);
+        var text = await response.Content.ReadAsStringAsync();
+        if (!response.IsSuccessStatusCode)
+        {
             throw new HttpRequestException(
-                $"Phoenix Query Server returned error during execute: {executeResponse.StatusCode} - {errorContent}. " +
-                $"This usually means the Phoenix Query Server is not ready or there's a connection issue.");
+                $"Phoenix Query Server returned error during createStatement: {response.StatusCode} - {text}.");
         }
 
-        var executeResponseText = await executeResponse.Content.ReadAsStringAsync();
-        var executeResult = JsonSerializer.Deserialize<AvaticaResponse>(executeResponseText, new JsonSerializerOptions
+        using var document = JsonDocument.Parse(text);
+        if (!document.RootElement.TryGetProperty("statementId", out var statementId))
         {
-            PropertyNameCaseInsensitive = true
-        });
-        
-        // Clean up statement after execution
+            throw new HttpRequestException(
+                $"Phoenix Query Server did not return a statementId. Response: {text.Substring(0, Math.Min(500, text.Length))}");
+        }
+
+        return statementId.GetInt32();
+    }
+
+    private async Task CloseStatementAsync(int statementId)
+    {
         try
         {
             var closeRequest = new Dictionary<string, object>
             {
                 ["request"] = "closeStatement",
-                ["statementHandle"] = new Dictionary<string, object>
-                {
-                    ["connectionId"] = _connectionId,
-                    ["id"] = statementHandle
-                }
+                ["connectionId"] = _connectionId!,
+                ["statementId"] = statementId
             };
             await _httpClient.PostAsJsonAsync("", closeRequest);
         }
-        catch { }
-        
-        if (executeResult?.Results == null || executeResult.Results.Length == 0)
+        catch
         {
-            Console.WriteLine($"DEBUG: No results in execute response. Response: {executeResponseText.Substring(0, Math.Min(500, executeResponseText.Length))}");
-            return new DataTable();
+            // The query result is already in hand. A close failure should not hide it.
         }
-
-        var dataTable = ConvertToDataTable(executeResult.Results[0]);
-        
-        // Log if we got columns but no rows (helps debug empty result issues)
-        if (dataTable.Columns.Count > 0 && dataTable.Rows.Count == 0)
-        {
-            Console.WriteLine($"DEBUG: Query returned {dataTable.Columns.Count} columns but 0 rows. SQL: {sql.Substring(0, Math.Min(100, sql.Length))}");
-        }
-        
-        return dataTable;
     }
 
     /// <summary>
