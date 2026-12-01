@@ -44,7 +44,8 @@ public class PhoenixConnectionInitializer : IHostedService
     /// <param name="cancellationToken">Cancellation token to cancel the operation</param>
     /// <returns>Task representing the asynchronous operation</returns>
     /// <remarks>
-    /// This method:
+    /// Initialization runs in the background so Kestrel can listen immediately.
+    /// The background work:
     /// 1. Waits 30 seconds for HBase/Phoenix to fully initialize
     /// 2. Attempts to open Phoenix connection
     /// 3. Logs success or failure (but doesn't throw exceptions)
@@ -57,7 +58,27 @@ public class PhoenixConnectionInitializer : IHostedService
     /// The 30-second wait plus PhoenixRestClient's retry logic (up to 10 attempts, 15s delays)
     /// accommodates this initialization period.
     /// </remarks>
-    public async Task StartAsync(CancellationToken cancellationToken)
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        // Do not block host startup. PhoenixConnectionInitializer is documented as
+        // non-blocking, and Kestrel must listen before the Phoenix retry loop finishes.
+        _ = InitializeAsync(cancellationToken);
+        return Task.CompletedTask;
+    }
+
+    private async Task InitializeAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await ConnectAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger?.LogInformation("Phoenix connection initialization cancelled");
+        }
+    }
+
+    private async Task ConnectAsync(CancellationToken cancellationToken)
     {
         // Wait for HBase/Phoenix to fully initialize (typically takes 30-60 seconds)
         _logger?.LogInformation("Waiting for HBase/Phoenix to fully initialize (30 seconds)...");
