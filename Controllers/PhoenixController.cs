@@ -255,7 +255,11 @@ public class PhoenixController : ControllerBase
             else
             {
                 await EnsureConnectionAsync();
-                await _phoenixRestClient.ExecuteNonQueryAsync(request.Sql);
+                var outcome = await _phoenixRestClient.ExecuteStatementAsync(request.Sql);
+                if (outcome.Table is { Columns.Count: > 0 })
+                {
+                    return Ok(ConvertDataTableToJson(outcome.Table));
+                }
             }
             return Ok(new { message = "Command executed successfully" });
         }

@@ -1313,6 +1313,11 @@ ORDER BY "info"."make"`,
                     throw new Error(data.error || 'Request failed');
                 }
 
+                if (data.columns && data.columns.length > 0) {
+                    displayResults(data);
+                    return;
+                }
+
                 document.getElementById('results').innerHTML =
                     `<div class="status success" style="display:block">${data.message || 'Command executed successfully!'}</div>`;
                 showStatus(data.message || 'Command executed successfully!', 'success');
