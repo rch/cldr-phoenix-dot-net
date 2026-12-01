@@ -21,6 +21,14 @@ using PhoenixDotNet;
 var environment = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT") ?? "Development";
 var builder = WebApplication.CreateBuilder(args);
 
+// Dual-stack listen. On this host net.ipv6.bindv6only=0, so [::] accepts
+// IPv4 (0.0.0.0, including Cloudflare WARP 100.96.0.4) and IPv6 (the WARP
+// address on CloudflareWARP). Binding 0.0.0.0 and [::] together fails
+// with EADDRINUSE. This replaces the default http://localhost:5000 URL.
+builder.WebHost.UseUrls(
+    "http://[::]:8099",
+    "http://[::]:8100");
+
 // Configure configuration sources in order of precedence:
 // 1. Environment variables (highest priority)
 // 2. appsettings.{environment}.json (environment-specific)
@@ -90,11 +98,8 @@ app.MapControllers();
 // Falls back to index.html for any unmatched routes
 app.MapFallbackToFile("index.html");
 
-// Configure Kestrel to listen on multiple ports
-// Port 8099: REST API endpoints
-// Port 8100: SQL Search GUI (also accessible via 8099)
-app.Urls.Add("http://0.0.0.0:8099");  // API port
-app.Urls.Add("http://0.0.0.0:8100");  // GUI port
+// Ports are bound in UseUrls above:
+// 8099 REST API, 8100 SQL Search GUI (also served on 8099).
 
 // Output startup information to console
 Console.WriteLine("Phoenix .NET API is starting...");
